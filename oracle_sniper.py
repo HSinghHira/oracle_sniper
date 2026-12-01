@@ -94,16 +94,63 @@ def parse_shapes(raw):
     return shapes
 
 
+def load_private_key(raw, passphrase):
+    """Repair common copy/paste damage to the API key secret and validate it.
+
+    Returns (pem_text, passphrase_to_use). Fails with a specific hint otherwise.
+    """
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    text = raw.replace("\\n", "\n").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if "PUBLIC KEY" in text and "PRIVATE KEY" not in text:
+        fail("OCI_PRIVATE_KEY contains a PUBLIC key. Paste the private .pem you downloaded "
+             "(the one that starts with '-----BEGIN PRIVATE KEY-----').")
+    if text.startswith(("ssh-", "ecdsa-")) or "OPENSSH PRIVATE KEY" in text:
+        fail("OCI_PRIVATE_KEY contains an SSH key. It must be the OCI API signing key (.pem) "
+             "from Profile > API keys, not your SSH key.")
+
+    match = re.search(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----(.*?)-----END \1-----", text, re.S)
+    if not match:
+        fail("OCI_PRIVATE_KEY is not a PEM private key. Paste the whole .pem file, "
+             "including the '-----BEGIN ...-----' and '-----END ...-----' lines.")
+    label, body = match.group(1), match.group(2)
+    # Headers of old-style encrypted keys (Proc-Type / DEK-Info) must keep their lines.
+    header_lines = [l.strip() for l in body.split("\n") if ":" in l]
+    b64 = "".join(l for l in body.split("\n") if ":" not in l)
+    b64 = re.sub(r"\s+", "", b64)  # keys pasted as one line with spaces
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    header = "\n".join(header_lines) + "\n\n" if header_lines else ""
+    pem = f"-----BEGIN {label}-----\n{header}" + "\n".join(lines) + f"\n-----END {label}-----\n"
+
+    encrypted = "ENCRYPTED" in label or "Proc-Type: 4,ENCRYPTED" in body
+    if not encrypted and passphrase:
+        log("Key has no passphrase; ignoring OCI_KEY_PASSPHRASE.")
+        passphrase = None
+    if encrypted and not passphrase:
+        fail("OCI_PRIVATE_KEY is encrypted. Set the OCI_KEY_PASSPHRASE secret.")
+
+    try:
+        load_pem_private_key(pem.encode(), passphrase.encode() if passphrase else None)
+    except (ValueError, TypeError) as e:
+        if encrypted:
+            fail("OCI_KEY_PASSPHRASE is wrong for this key.")
+        fail(f"OCI_PRIVATE_KEY could not be parsed ({type(e).__name__}). The secret is "
+             "probably truncated; re-paste the full .pem contents.")
+    return pem, passphrase
+
+
 TENANCY = env("OCI_TENANCY_OCID", required=True)
+_KEY_PEM, _KEY_PASS = load_private_key(env("OCI_PRIVATE_KEY", required=True),
+                                       env("OCI_KEY_PASSPHRASE"))
 OCI_CONFIG = {
     "user": env("OCI_USER_OCID", required=True),
     "tenancy": TENANCY,
     "fingerprint": env("OCI_FINGERPRINT", required=True),
-    "key_content": env("OCI_PRIVATE_KEY", required=True),
+    "key_content": _KEY_PEM,
     "region": env("OCI_REGION", "ap-mumbai-1"),
 }
-if env("OCI_KEY_PASSPHRASE"):
-    OCI_CONFIG["pass_phrase"] = env("OCI_KEY_PASSPHRASE")
+if _KEY_PASS:
+    OCI_CONFIG["pass_phrase"] = _KEY_PASS
 
 COMPARTMENT = env("OCI_COMPARTMENT_OCID", TENANCY)
 SSH_PUBLIC_KEY = env("SSH_PUBLIC_KEY", required=True)
